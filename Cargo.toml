@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/bav-format", "crates/bav-encode", "crates/bav-engine"]
+members = ["crates/bav-format", "crates/bav-encode", "crates/bav-engine", "crates/bav-wasm"]
 resolver = "2"
 
 [workspace.package]

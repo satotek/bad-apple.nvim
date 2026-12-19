@@ -1,9 +1,9 @@
-use std::{fmt, io::Cursor};
+use std::fmt;
 
-const MAGIC: &[u8; 4] = b"BAV2";
-const VERSION: u16 = 2;
+const MAGIC: &[u8; 4] = b"BAV3";
+const VERSION: u16 = 3;
 const HEADER_SIZE: usize = 32;
-const INDEX_ENTRY_SIZE: usize = 24;
+const INDEX_ENTRY_SIZE: usize = 20;
 const KEYFRAME: u8 = 0;
 const DELTA: u8 = 1;
 
@@ -31,35 +31,26 @@ pub enum Error {
     Invalid(&'static str),
     Truncated,
     FrameOutOfRange,
-    Io(std::io::Error),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(message) => write!(f, "invalid BAV2 file: {message}"),
-            Self::Truncated => write!(f, "truncated BAV2 file"),
+            Self::Invalid(message) => write!(f, "invalid BAV3 file: {message}"),
+            Self::Truncated => write!(f, "truncated BAV3 file"),
             Self::FrameOutOfRange => write!(f, "frame index is out of range"),
-            Self::Io(error) => write!(f, "BAV2 compression error: {error}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Chunk {
     first_frame: u32,
     frame_count: u16,
     offset: usize,
-    compressed_len: usize,
-    raw_len: usize,
+    len: usize,
 }
 
 pub struct Movie {
@@ -120,14 +111,12 @@ impl Movie {
                 frame_count: read_u16(&bytes, cursor + 4)?,
                 offset: usize::try_from(read_u64(&bytes, cursor + 8)?)
                     .map_err(|_| Error::Invalid("chunk offset is too large"))?,
-                compressed_len: usize::try_from(read_u32(&bytes, cursor + 16)?)
-                    .map_err(|_| Error::Invalid("compressed chunk is too large"))?,
-                raw_len: usize::try_from(read_u32(&bytes, cursor + 20)?)
-                    .map_err(|_| Error::Invalid("raw chunk is too large"))?,
+                len: usize::try_from(read_u32(&bytes, cursor + 16)?)
+                    .map_err(|_| Error::Invalid("chunk is too large"))?,
             };
             let chunk_end = chunk
                 .offset
-                .checked_add(chunk.compressed_len)
+                .checked_add(chunk.len)
                 .ok_or(Error::Truncated)?;
             if chunk.frame_count == 0
                 || chunk.first_frame != expected_frame
@@ -184,12 +173,8 @@ impl Movie {
 
     fn decode_chunk(&self, index: usize) -> Result<Vec<Vec<u8>>, Error> {
         let chunk = self.chunks[index];
-        let compressed = &self.bytes[chunk.offset..chunk.offset + chunk.compressed_len];
-        let raw = zstd::stream::decode_all(Cursor::new(compressed))?;
-        if raw.len() != chunk.raw_len {
-            return Err(Error::Invalid("incorrect uncompressed chunk size"));
-        }
-        decode_records(&raw, chunk.frame_count, self.metadata.frame_size())
+        let raw = &self.bytes[chunk.offset..chunk.offset + chunk.len];
+        decode_records(raw, chunk.frame_count, self.metadata.frame_size())
     }
 }
 
@@ -211,15 +196,13 @@ pub fn encode(metadata: Metadata, frames: &[Vec<u8>]) -> Result<Vec<u8>, Error> 
 
     for (chunk_index, chunk_frames) in frames.chunks(interval).enumerate() {
         let raw = encode_records(chunk_frames);
-        let compressed = zstd::stream::encode_all(Cursor::new(&raw), 12)?;
         let offset = output.len();
-        output.extend_from_slice(&compressed);
+        output.extend_from_slice(&raw);
         chunks.push(Chunk {
             first_frame: (chunk_index * interval) as u32,
             frame_count: chunk_frames.len() as u16,
             offset,
-            compressed_len: compressed.len(),
-            raw_len: raw.len(),
+            len: raw.len(),
         });
     }
 
@@ -229,8 +212,7 @@ pub fn encode(metadata: Metadata, frames: &[Vec<u8>]) -> Result<Vec<u8>, Error> 
         output.extend_from_slice(&chunk.frame_count.to_le_bytes());
         output.extend_from_slice(&0_u16.to_le_bytes());
         output.extend_from_slice(&(chunk.offset as u64).to_le_bytes());
-        output.extend_from_slice(&(chunk.compressed_len as u32).to_le_bytes());
-        output.extend_from_slice(&(chunk.raw_len as u32).to_le_bytes());
+        output.extend_from_slice(&(chunk.len as u32).to_le_bytes());
     }
 
     output[0..4].copy_from_slice(MAGIC);
@@ -368,7 +350,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_indexed_compressed_chunks_and_seeks() {
+    fn round_trips_indexed_chunks_and_seeks() {
         let frames = vec![
             vec![0b0000_0000, 0b1111_0000],
             vec![0b0000_0001, 0b1111_0000],
