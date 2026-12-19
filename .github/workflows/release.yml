@@ -21,7 +21,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -31,7 +31,7 @@ jobs:
       - run: cargo build --release -p bav-engine -p bav-encode --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/bav-engine bav-engine-${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/bav-encode bav-encode-${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.target }}
           path: |
@@ -42,11 +42,11 @@ jobs:
     needs: [engine]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: artifacts/*

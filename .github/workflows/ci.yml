@@ -9,7 +9,7 @@ jobs:
   rust-and-nvim:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -31,11 +31,11 @@ jobs:
       - name: Build engine and encoder
         run: cargo build -p bav-engine -p bav-encode
 
-      - name: Install Neovim 0.11
+      - name: Install latest stable Neovim
         uses: rhysd/action-setup-vim@v1
         with:
           neovim: true
-          version: v0.11.0
+          version: stable
 
       - name: Generate synthetic test movie (.bav.gz) and run Neovim integration test
         run: |
