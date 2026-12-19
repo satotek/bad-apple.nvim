@@ -5,6 +5,8 @@ local paths = require("bad-apple.paths")
 local MESSAGE_FRAME_PATCH = 1
 local MESSAGE_METADATA = 2
 local MESSAGE_ENDED = 3
+local PROTOCOL_VERSION = 2
+local MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 
 local WINDOW_OPTIONS = {
   "wrap",
@@ -163,6 +165,8 @@ function Player.new(options, on_stop)
     pending_total_rows = nil,
     pending_frame_index = nil,
     render_scheduled = false,
+    metadata_received = false,
+    protocol_error = false,
     stopping = false,
   }, Player)
 end
@@ -636,14 +640,54 @@ function Player:flush_frame()
   self:update_winbar()
 end
 
+function Player:fail_protocol(reason)
+  if self.protocol_error then
+    return
+  end
+  self.protocol_error = true
+  self.bytes = ""
+  self.pending_rows = {}
+  self.pending_total_rows = nil
+  self.pending_frame_index = nil
+  vim.schedule(function()
+    vim.notify(
+      "bad-apple.nvim: incompatible bav-engine protocol ("
+        .. reason
+        .. "). Run :BadAppleInstall! to update binaries and assets.",
+      vim.log.levels.ERROR
+    )
+    self:stop(true)
+  end)
+end
+
 function Player:apply_message(payload)
+  if self.protocol_error then
+    return
+  end
+  if #payload < 1 then
+    self:fail_protocol("empty message payload")
+    return
+  end
+
   local message_type = payload:byte(1)
   if message_type == MESSAGE_METADATA then
-    if #payload >= 11 then
-      self.fps = read_u16(payload, 2)
-      self.frame_count = read_u32(payload, 4)
-      self:schedule_flush()
+    if #payload < 11 then
+      self:fail_protocol("truncated metadata payload")
+      return
     end
+    if #payload >= 13 then
+      local protocol_version = read_u16(payload, 12)
+      if protocol_version ~= PROTOCOL_VERSION then
+        self:fail_protocol(
+          string.format("expected protocol v%d, got v%d", PROTOCOL_VERSION, protocol_version)
+        )
+        return
+      end
+    end
+    self.metadata_received = true
+    self.fps = read_u16(payload, 2)
+    self.frame_count = read_u32(payload, 4)
+    self:schedule_flush()
     return
   end
 
@@ -654,7 +698,17 @@ function Player:apply_message(payload)
     return
   end
 
-  if message_type ~= MESSAGE_FRAME_PATCH or #payload < 9 then
+  if message_type ~= MESSAGE_FRAME_PATCH then
+    return
+  end
+
+  if not self.metadata_received then
+    self:fail_protocol("missing metadata header; outdated bav-engine binary")
+    return
+  end
+
+  if #payload < 9 then
+    self:fail_protocol("truncated frame patch header")
     return
   end
 
@@ -662,6 +716,33 @@ function Player:apply_message(payload)
   local total_rows = read_u16(payload, 6)
   local row_count = read_u16(payload, 8)
   local cursor = 10
+  local decoded_rows = {}
+
+  for _ = 1, row_count do
+    if cursor + 5 > #payload then
+      self:fail_protocol("truncated row entry header")
+      return
+    end
+    local row = read_u16(payload, cursor)
+    local length = read_u32(payload, cursor + 2)
+    cursor = cursor + 6
+    if cursor + length - 1 > #payload then
+      self:fail_protocol("truncated row entry payload")
+      return
+    end
+    local line = payload:sub(cursor, cursor + length - 1)
+    if line:find("[\r\n]") then
+      self:fail_protocol("row text contains unexpected newline")
+      return
+    end
+    decoded_rows[row] = line
+    cursor = cursor + length
+  end
+
+  if cursor ~= #payload + 1 then
+    self:fail_protocol("unexpected trailing bytes in frame patch")
+    return
+  end
 
   -- Drop stale queued rows beyond the new height when shrinking the window.
   if self.pending_total_rows and total_rows < self.pending_total_rows then
@@ -674,27 +755,33 @@ function Player:apply_message(payload)
 
   self.pending_frame_index = frame_index
   self.pending_total_rows = total_rows
-  for _ = 1, row_count do
-    local row = read_u16(payload, cursor)
-    local length = read_u32(payload, cursor + 2)
-    cursor = cursor + 6
-    self.pending_rows[row] = payload:sub(cursor, cursor + length - 1)
-    cursor = cursor + length
+  for row, line in pairs(decoded_rows) do
+    self.pending_rows[row] = line
   end
 
   self:schedule_flush()
 end
 
 function Player:consume(data)
+  if self.protocol_error then
+    return
+  end
   self.bytes = self.bytes .. data
   while #self.bytes >= 4 do
     local payload_size = read_u32(self.bytes, 1)
+    if payload_size > MAX_PAYLOAD_BYTES then
+      self:fail_protocol("frame payload exceeds maximum size")
+      return
+    end
     if #self.bytes < payload_size + 4 then
       return
     end
     local payload = self.bytes:sub(5, payload_size + 4)
     self.bytes = self.bytes:sub(payload_size + 5)
     self:apply_message(payload)
+    if self.protocol_error then
+      return
+    end
   end
 end
 

@@ -182,4 +182,73 @@ if test_video and test_video ~= "" then
   bad_apple.stop()
 end
 
+-- Verify :BadAppleInstall command is registered with bang support.
+vim.cmd("runtime plugin/bad-apple.lua")
+local install_cmd = vim.api.nvim_get_commands({})["BadAppleInstall"]
+assert(install_cmd and install_cmd.bang == true, ":BadAppleInstall! command was not registered")
+
+-- Verify protocol mismatch / malformed packet handling fails cleanly without crashing.
+local Player = require("bad-apple.player")
+local function u16_le(n)
+  return string.char(n % 256, math.floor(n / 256) % 256)
+end
+local function u32_le(n)
+  return string.char(
+    n % 256,
+    math.floor(n / 256) % 256,
+    math.floor(n / 65536) % 256,
+    math.floor(n / 16777216) % 256
+  )
+end
+local function frame_packet(payload)
+  return u32_le(#payload) .. payload
+end
+
+local captured_errors = {}
+local original_notify = vim.notify
+vim.notify = function(msg, level)
+  if level == vim.log.levels.ERROR then
+    captured_errors[#captured_errors + 1] = msg
+  end
+end
+
+-- 1) v0.6.0-style FRAME_PATCH without prior MESSAGE_METADATA.
+local p_legacy = Player.new({})
+local legacy_payload = string.char(1) .. u32_le(0) .. u16_le(1) .. u16_le(0) .. u32_le(3) .. "abc"
+p_legacy:consume(frame_packet(legacy_payload))
+assert(p_legacy.protocol_error == true, "legacy v0.6.0 packet without metadata must trigger protocol_error")
+
+-- 2) MESSAGE_METADATA with unsupported protocol version (99).
+local p_future = Player.new({})
+local future_meta = string.char(2) .. u16_le(30) .. u32_le(100) .. u16_le(480) .. u16_le(360) .. u16_le(99)
+p_future:consume(frame_packet(future_meta))
+assert(p_future.protocol_error == true, "unsupported protocol_version must trigger protocol_error")
+
+-- 3) Backward-compatible 11-byte MESSAGE_METADATA (v0.7.0) is accepted, then malformed/newline patch is rejected.
+local p_compat = Player.new({})
+local v070_meta = string.char(2) .. u16_le(30) .. u32_le(100) .. u16_le(480) .. u16_le(360)
+p_compat:consume(frame_packet(v070_meta))
+assert(p_compat.metadata_received == true and p_compat.protocol_error == false, "v0.7.0 11-byte metadata must remain compatible")
+local newline_patch = string.char(1) .. u32_le(1) .. u16_le(1) .. u16_le(1) .. u16_le(0) .. u32_le(3) .. "a\nb"
+p_compat:consume(frame_packet(newline_patch))
+assert(p_compat.protocol_error == true, "newline inside frame row must trigger protocol_error")
+
+-- 4) Truncated row payload inside FRAME_PATCH after valid metadata.
+local p_trunc = Player.new({})
+local v2_meta = string.char(2) .. u16_le(30) .. u32_le(100) .. u16_le(480) .. u16_le(360) .. u16_le(2)
+p_trunc:consume(frame_packet(v2_meta))
+assert(p_trunc.metadata_received == true and p_trunc.protocol_error == false, "v2 metadata must be accepted")
+local truncated_patch = string.char(1) .. u32_le(1) .. u16_le(1) .. u16_le(1) .. u16_le(0) .. u32_le(10) .. "short"
+p_trunc:consume(frame_packet(truncated_patch))
+assert(p_trunc.protocol_error == true, "truncated row payload must trigger protocol_error")
+
+vim.wait(200, function()
+  return #captured_errors >= 4
+end, 10)
+vim.notify = original_notify
+assert(#captured_errors >= 4, "protocol mismatch errors were not reported")
+for _, msg in ipairs(captured_errors) do
+  assert(msg:find(":BadAppleInstall!", 1, true) ~= nil, "protocol error must suggest :BadAppleInstall!")
+end
+
 print("player integration test passed")

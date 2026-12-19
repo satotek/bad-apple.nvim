@@ -15,6 +15,7 @@ use std::{
 const MESSAGE_FRAME_PATCH: u8 = 1;
 const MESSAGE_METADATA: u8 = 2;
 const MESSAGE_ENDED: u8 = 3;
+const PROTOCOL_VERSION: u16 = 2;
 const DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
@@ -824,13 +825,14 @@ fn decide_dot(
 }
 
 fn write_metadata(output: &mut impl Write, metadata: bav_format::Metadata) -> io::Result<()> {
-    let payload_size: u32 = 1 + 2 + 4 + 2 + 2;
+    let payload_size: u32 = 1 + 2 + 4 + 2 + 2 + 2;
     output.write_all(&payload_size.to_le_bytes())?;
     output.write_all(&[MESSAGE_METADATA])?;
     output.write_all(&metadata.fps.to_le_bytes())?;
     output.write_all(&metadata.frame_count.to_le_bytes())?;
     output.write_all(&metadata.width.to_le_bytes())?;
     output.write_all(&metadata.height.to_le_bytes())?;
+    output.write_all(&PROTOCOL_VERSION.to_le_bytes())?;
     output.flush()
 }
 
@@ -1052,6 +1054,32 @@ mod tests {
 
         let _ = fs::remove_file(raw_path);
         let _ = fs::remove_file(gz_path);
+    }
+
+    #[test]
+    fn write_metadata_includes_protocol_version() {
+        let metadata = bav_format::Metadata {
+            width: 480,
+            height: 360,
+            fps: 30,
+            frame_count: 6573,
+            keyframe_interval: 30,
+        };
+        let mut buf = Vec::new();
+        write_metadata(&mut buf, metadata).unwrap();
+
+        let payload_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        assert_eq!(payload_len, 13);
+        assert_eq!(buf.len(), 4 + payload_len);
+        assert_eq!(buf[4], MESSAGE_METADATA);
+        assert_eq!(u16::from_le_bytes(buf[5..7].try_into().unwrap()), 30);
+        assert_eq!(u32::from_le_bytes(buf[7..11].try_into().unwrap()), 6573);
+        assert_eq!(u16::from_le_bytes(buf[11..13].try_into().unwrap()), 480);
+        assert_eq!(u16::from_le_bytes(buf[13..15].try_into().unwrap()), 360);
+        assert_eq!(
+            u16::from_le_bytes(buf[15..17].try_into().unwrap()),
+            PROTOCOL_VERSION
+        );
     }
 
     #[test]

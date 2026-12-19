@@ -47,9 +47,8 @@ Run the player:
 On first use, the plugin downloads the platform-specific Rust player and
 encoder, then downloads the source PV to your machine and uses `ffmpeg` to
 generate the high-resolution BAV3 movie and MP3 audio locally. No movie or
-audio asset is distributed in this repository or its GitHub Releases. Files
-are stored under `stdpath("data")/bad-apple.nvim`, outside the plugin checkout.
-Remove that directory to force a fresh automatic installation.
+audio asset is distributed in this repository or its GitHub Releases. Files are stored under `stdpath("data")/bad-apple.nvim`, outside the plugin
+checkout. Run `:BadAppleInstall!` to force a fresh re-download and conversion.
 
 ## Development setup
 
@@ -84,6 +83,7 @@ when neither `engine_path` nor a `bav-engine` executable on `PATH` is found.
 :BadApple tab
 :BadApplePlay ~/.local/share/bad-apple/movie.bav.gz
 :BadApplePlay /path/to/any-video.mp4
+:BadAppleInstall!
 :checkhealth bad-apple
 ```
 

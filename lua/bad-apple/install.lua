@@ -52,6 +52,30 @@ local function download_async(url, destination, on_success, on_error)
   end)
 end
 
+local function verify_movie_header(path)
+  local file = io.open(path, "rb")
+  if not file then
+    return false, "generated movie file is unreadable"
+  end
+  local header = file:read(4)
+  file:close()
+  if not header or #header < 4 then
+    return false, "generated movie file is truncated"
+  end
+  if path:lower():sub(-3) == ".gz" then
+    local b1, b2 = header:byte(1, 2)
+    if b1 == 0x1f and b2 == 0x8b then
+      return true
+    end
+    return false,
+      "bav-encode produced an outdated format (release assets may still be updating); retry :BadAppleInstall! shortly"
+  end
+  if header == "BAV3" then
+    return true
+  end
+  return false, "generated movie is not BAV3 format; retry :BadAppleInstall! shortly"
+end
+
 local function run_steps(steps, index, on_complete, on_error)
   if index > #steps then
     on_complete()
@@ -133,6 +157,12 @@ function M.install(force, options, on_done)
   installing = true
   run_steps(steps, 1, function()
     installing = false
+    local valid_movie, movie_err = verify_movie_header(movie)
+    if not valid_movie then
+      vim.uv.fs_unlink(movie)
+      vim.notify("bad-apple.nvim: installation failed: " .. movie_err, vim.log.levels.ERROR)
+      return
+    end
     local legacy_movie = paths.legacy_installed_movie()
     if vim.fn.filereadable(movie) == 1 and vim.fn.filereadable(legacy_movie) == 1 then
       vim.uv.fs_unlink(legacy_movie)

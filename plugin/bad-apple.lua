@@ -19,3 +19,10 @@ end, {
     return { "current", "float", "tab" }
   end,
 })
+
+vim.api.nvim_create_user_command("BadAppleInstall", function(command)
+  require("bad-apple").install(command.bang)
+end, {
+  bang = true,
+  desc = "Install or update bad-apple.nvim binaries and local media assets (use ! to force)",
+})
