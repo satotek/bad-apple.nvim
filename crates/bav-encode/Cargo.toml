@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 bav-format = { path = "../bav-format" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

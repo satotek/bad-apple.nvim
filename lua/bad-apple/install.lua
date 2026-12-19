@@ -1,6 +1,7 @@
 local paths = require("bad-apple.paths")
 
 local M = {}
+local installing = false
 
 local function target()
   local os = vim.uv.os_uname().sysname
@@ -15,24 +16,57 @@ local function target()
       x86_64 = "x86_64-unknown-linux-gnu",
     },
   }
-  local target = targets[os] and targets[os][architecture]
-  if not target then
+  local release_target = targets[os] and targets[os][architecture]
+  if not release_target then
     error(string.format("unsupported platform: %s/%s", os, architecture))
   end
-  return target
+  return release_target
 end
 
-local function download(url, destination)
+local function run_async(command, on_success, on_error)
+  vim.system(command, { text = true }, function(result)
+    vim.schedule(function()
+      if result.code == 0 then
+        on_success()
+      else
+        local message = vim.trim(result.stderr ~= "" and result.stderr or "command failed")
+        on_error(message)
+      end
+    end)
+  end)
+end
+
+local function download_async(url, destination, on_success, on_error)
   local temporary = destination .. ".download"
-  local result = vim.system({ "curl", "-fL", "--retry", "3", "-o", temporary, url }, { text = true }):wait()
-  if result.code ~= 0 then
+  run_async({ "curl", "-fL", "--retry", "3", "-o", temporary, url }, function()
+    local ok, err = vim.uv.fs_rename(temporary, destination)
+    if not ok then
+      vim.uv.fs_unlink(temporary)
+      on_error(err or ("failed to save " .. destination))
+      return
+    end
+    on_success()
+  end, function(message)
     vim.uv.fs_unlink(temporary)
-    error(vim.trim(result.stderr ~= "" and result.stderr or "download failed: " .. url))
-  end
-  assert(vim.uv.fs_rename(temporary, destination))
+    on_error(message ~= "" and message or ("download failed: " .. url))
+  end)
 end
 
-function M.install(force, options)
+local function run_steps(steps, index, on_complete, on_error)
+  if index > #steps then
+    on_complete()
+    return
+  end
+  steps[index](function()
+    run_steps(steps, index + 1, on_complete, on_error)
+  end, on_error)
+end
+
+function M.install(force, options, on_done)
+  if installing then
+    vim.notify("bad-apple.nvim: installation is already in progress", vim.log.levels.INFO)
+    return
+  end
   if vim.fn.executable("curl") ~= 1 then
     error("curl is required to download the player and source PV")
   end
@@ -48,30 +82,70 @@ function M.install(force, options)
   local movie = paths.installed_movie()
   local audio = paths.installed_audio()
   local release_base = assert(options.release_base, "release_base is required"):gsub("/$", "")
-
   local release_target = target()
-  vim.notify("bad-apple.nvim: installing player binaries...")
+
+  local steps = {}
+
   if force or vim.fn.executable(engine) ~= 1 then
-    download(release_base .. "/bav-engine-" .. release_target, engine)
-    assert(vim.uv.fs_chmod(engine, 493))
-  end
-  if force or vim.fn.executable(encoder) ~= 1 then
-    download(release_base .. "/bav-encode-" .. release_target, encoder)
-    assert(vim.uv.fs_chmod(encoder, 493))
-  end
-  if vim.fn.filereadable(source) ~= 1 then
-    vim.notify("bad-apple.nvim: downloading the source PV for local conversion...")
-    download(assert(options.source_url, "source_url is required"), source)
-  end
-  if force or vim.fn.filereadable(movie) ~= 1 or vim.fn.filereadable(audio) ~= 1 then
-    vim.notify("bad-apple.nvim: generating local movie and audio assets...")
-    local result = vim.system({ encoder, "--video", source, movie, audio }, { text = true }):wait()
-    if result.code ~= 0 then
-      error(vim.trim(result.stderr ~= "" and result.stderr or "local media conversion failed"))
+    steps[#steps + 1] = function(next_step, fail)
+      vim.notify("bad-apple.nvim: downloading bav-engine...", vim.log.levels.INFO)
+      download_async(release_base .. "/bav-engine-" .. release_target, engine, function()
+        local ok, err = vim.uv.fs_chmod(engine, 493)
+        if not ok then
+          fail(err or "failed to chmod bav-engine")
+          return
+        end
+        next_step()
+      end, fail)
     end
   end
-  vim.fn.writefile({ tostring(options.asset_version) }, paths.installed_version())
-  vim.notify("bad-apple.nvim: local installation complete", vim.log.levels.INFO)
+
+  if force or vim.fn.executable(encoder) ~= 1 then
+    steps[#steps + 1] = function(next_step, fail)
+      vim.notify("bad-apple.nvim: downloading bav-encode...", vim.log.levels.INFO)
+      download_async(release_base .. "/bav-encode-" .. release_target, encoder, function()
+        local ok, err = vim.uv.fs_chmod(encoder, 493)
+        if not ok then
+          fail(err or "failed to chmod bav-encode")
+          return
+        end
+        next_step()
+      end, fail)
+    end
+  end
+
+  if vim.fn.filereadable(source) ~= 1 then
+    steps[#steps + 1] = function(next_step, fail)
+      vim.notify("bad-apple.nvim: downloading source PV for local conversion...", vim.log.levels.INFO)
+      download_async(assert(options.source_url, "source_url is required"), source, next_step, fail)
+    end
+  end
+
+  if force or vim.fn.filereadable(movie) ~= 1 or vim.fn.filereadable(audio) ~= 1 then
+    steps[#steps + 1] = function(next_step, fail)
+      vim.notify("bad-apple.nvim: generating local movie and audio assets...", vim.log.levels.INFO)
+      run_async({ encoder, "--video", source, movie, audio }, next_step, function(message)
+        fail(message ~= "" and message or "local media conversion failed")
+      end)
+    end
+  end
+
+  installing = true
+  run_steps(steps, 1, function()
+    installing = false
+    local legacy_movie = paths.legacy_installed_movie()
+    if vim.fn.filereadable(movie) == 1 and vim.fn.filereadable(legacy_movie) == 1 then
+      vim.uv.fs_unlink(legacy_movie)
+    end
+    vim.fn.writefile({ tostring(options.asset_version) }, paths.installed_version())
+    vim.notify("bad-apple.nvim: local installation complete", vim.log.levels.INFO)
+    if on_done then
+      on_done()
+    end
+  end, function(message)
+    installing = false
+    vim.notify("bad-apple.nvim: installation failed: " .. message, vim.log.levels.ERROR)
+  end)
 end
 
 return M

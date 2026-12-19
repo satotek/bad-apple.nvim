@@ -9,6 +9,15 @@ function M.data_dir()
   return vim.fn.stdpath("data") .. "/bad-apple.nvim"
 end
 
+function M.cache_dir()
+  return vim.fn.stdpath("cache") .. "/bad-apple.nvim"
+end
+
+function M.is_bav_path(path)
+  local lower = path:lower()
+  return lower:sub(-4) == ".bav" or lower:sub(-7) == ".bav.gz"
+end
+
 function M.installed_engine()
   return M.data_dir() .. "/bin/bav-engine"
 end
@@ -22,6 +31,10 @@ function M.source_video()
 end
 
 function M.installed_movie()
+  return M.data_dir() .. "/movie.bav.gz"
+end
+
+function M.legacy_installed_movie()
   return M.data_dir() .. "/movie.bav"
 end
 
@@ -64,9 +77,40 @@ function M.resolve_engine(configured)
   return nil
 end
 
+function M.resolve_encoder(configured)
+  if configured and vim.fn.executable(configured) == 1 then
+    return vim.fn.expand(configured)
+  end
+  if vim.fn.executable(M.installed_encoder()) == 1 then
+    return M.installed_encoder()
+  end
+  local path_encoder = vim.fn.exepath("bav-encode")
+  if path_encoder ~= "" then
+    return path_encoder
+  end
+  local root = M.root()
+  if root then
+    for _, profile in ipairs({ "release", "debug" }) do
+      local candidate = root .. "/target/" .. profile .. "/bav-encode"
+      if vim.fn.executable(candidate) == 1 then
+        return candidate
+      end
+    end
+  end
+  return nil
+end
+
 function M.resolve_movie(configured)
-  local candidate = configured and vim.fn.expand(configured) or M.installed_movie()
-  return vim.fn.filereadable(candidate) == 1 and candidate or nil
+  if configured then
+    local candidate = vim.fn.expand(configured)
+    return vim.fn.filereadable(candidate) == 1 and candidate or nil
+  end
+  for _, candidate in ipairs({ M.installed_movie(), M.legacy_installed_movie() }) do
+    if vim.fn.filereadable(candidate) == 1 then
+      return candidate
+    end
+  end
+  return nil
 end
 
 function M.resolve_audio(configured)

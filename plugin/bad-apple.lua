@@ -10,6 +10,12 @@ end, {
   complete = "file",
 })
 
-vim.api.nvim_create_user_command("BadApple", function()
-  require("bad-apple").play()
-end, {})
+vim.api.nvim_create_user_command("BadApple", function(command)
+  local mode = command.args ~= "" and command.args or nil
+  require("bad-apple").play(nil, mode and { open = mode } or nil)
+end, {
+  nargs = "?",
+  complete = function()
+    return { "current", "float", "tab" }
+  end,
+})

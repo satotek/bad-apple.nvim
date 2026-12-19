@@ -1,7 +1,8 @@
 use bav_format::{Metadata, encode};
+use flate2::{Compression, write::GzEncoder};
 use std::{
     env, fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
     process::{Command, ExitCode, Stdio},
 };
@@ -99,6 +100,7 @@ fn encode_video(input: &str, movie: &str, audio: &str) -> Result<(), Box<dyn std
     }
     write_movie(movie, 30, 480, 360, frames)?;
 
+    // Allow silent videos (no audio stream) by ignoring audio extraction failure and removing empty output.
     let status = Command::new("ffmpeg")
         .args([
             "-v",
@@ -107,6 +109,8 @@ fn encode_video(input: &str, movie: &str, audio: &str) -> Result<(), Box<dyn std
             "-i",
             input,
             "-vn",
+            "-map",
+            "0:a:0",
             "-codec:a",
             "libmp3lame",
             "-q:a",
@@ -115,7 +119,8 @@ fn encode_video(input: &str, movie: &str, audio: &str) -> Result<(), Box<dyn std
         ])
         .status()?;
     if !status.success() {
-        return Err("ffmpeg audio conversion failed".into());
+        let _ = fs::remove_file(audio);
+        eprintln!("bav-encode: no audio stream extracted, continuing silently");
     }
     Ok(())
 }
@@ -161,7 +166,14 @@ fn write_movie(
         frame_count: frames.len() as u32,
         keyframe_interval: fps,
     };
-    fs::write(output, encode(metadata, &frames)?)?;
+    let encoded = encode(metadata, &frames)?;
+    if output.ends_with(".gz") {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&encoded)?;
+        fs::write(output, encoder.finish()?)?;
+    } else {
+        fs::write(output, encoded)?;
+    }
     println!("wrote {} frames to {output}", frames.len());
     Ok(())
 }
