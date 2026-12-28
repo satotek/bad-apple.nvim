@@ -1,99 +1,54 @@
 use bav_format::Movie;
+use bav_render::{RenderOptions, RenderScratch, RenderStyle};
 use wasm_bindgen::prelude::*;
-
-const DOTS: [(usize, usize, u8); 8] = [
-    (0, 0, 0x01),
-    (0, 1, 0x02),
-    (0, 2, 0x04),
-    (1, 0, 0x08),
-    (1, 1, 0x10),
-    (1, 2, 0x20),
-    (0, 3, 0x40),
-    (1, 3, 0x80),
-];
-
-const HALF_BLOCKS: [char; 4] = [' ', '▀', '▄', '█'];
 
 #[wasm_bindgen]
 pub struct BavPlayer {
     movie: Movie,
-    prev_rows: Vec<String>,
-    invert: bool,
-    block_mode: bool,
+    scratch: RenderScratch,
+    options: RenderOptions,
+    custom_size: Option<(usize, usize)>,
 }
 
-fn render_braille_line(
-    bits: &[u8],
-    row_bytes: usize,
-    width: usize,
-    height: usize,
-    ry: usize,
-    invert: bool,
-) -> String {
-    let cols = width.div_ceil(2);
-    let mut line = String::with_capacity(cols * 3);
-    for cx in 0..cols {
-        let mut mask = 0u8;
-        for (dx, dy, bit) in DOTS {
-            let x = cx * 2 + dx;
-            let y = ry * 4 + dy;
-            if x < width && y < height {
-                let lit = (bits[y * row_bytes + (x / 8)] & (0x80 >> (x % 8))) != 0;
-                if lit ^ invert {
-                    mask |= bit;
-                }
-            }
-        }
-        if let Some(ch) = char::from_u32(0x2800 + u32::from(mask)) {
-            line.push(ch);
-        }
+impl BavPlayer {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, bav_format::Error> {
+        let movie = Movie::open(bytes.to_vec())?;
+        Ok(Self {
+            movie,
+            scratch: RenderScratch::default(),
+            options: RenderOptions::default(),
+            custom_size: None,
+        })
     }
-    line
-}
 
-fn render_block_line(
-    bits: &[u8],
-    row_bytes: usize,
-    width: usize,
-    height: usize,
-    ry: usize,
-    invert: bool,
-) -> String {
-    let mut line = String::with_capacity(width * 3);
-    let y_top = ry * 2;
-    let y_bot = y_top + 1;
-    for x in 0..width {
-        let byte_idx = x / 8;
-        let bit_mask = 0x80 >> (x % 8);
-        let top = if y_top < height {
-            ((bits[y_top * row_bytes + byte_idx] & bit_mask) != 0) ^ invert
-        } else {
-            false
-        };
-        let bot = if y_bot < height {
-            ((bits[y_bot * row_bytes + byte_idx] & bit_mask) != 0) ^ invert
-        } else {
-            false
-        };
-        let idx = usize::from(top) | (usize::from(bot) << 1);
-        line.push(HALF_BLOCKS[idx]);
+    fn effective_size(&self) -> (usize, usize) {
+        if let Some(size) = self.custom_size {
+            return size;
+        }
+        let meta = self.movie.metadata();
+        let width = usize::from(meta.width);
+        let height = usize::from(meta.height);
+        match self.options.style {
+            RenderStyle::Braille => (width.div_ceil(2), height.div_ceil(4)),
+            RenderStyle::HalfBlock => (width, height.div_ceil(2)),
+        }
     }
-    line
+
+    fn render_frame(&mut self, frame_index: u32) -> Result<(), bav_format::Error> {
+        let meta = self.movie.metadata();
+        let (cols, rows) = self.effective_size();
+        let bits = self.movie.frame(frame_index)?;
+        self.scratch
+            .render(bits, meta.width, meta.height, cols, rows, self.options);
+        Ok(())
+    }
 }
 
 #[wasm_bindgen]
 impl BavPlayer {
     #[wasm_bindgen(constructor)]
     pub fn new(bytes: &[u8]) -> Result<Self, JsValue> {
-        let movie =
-            Movie::open(bytes.to_vec()).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let text_rows = usize::from(movie.metadata().height).div_ceil(4);
-        Ok(Self {
-            movie,
-            prev_rows: vec![String::new(); text_rows],
-            invert: false,
-            block_mode: false,
-        })
+        Self::from_bytes(bytes).map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     pub fn fps(&self) -> u16 {
@@ -113,63 +68,100 @@ impl BavPlayer {
     }
 
     pub fn text_rows(&self) -> usize {
-        self.prev_rows.len()
+        self.effective_size().1
     }
 
     pub fn text_cols(&self) -> usize {
-        let width = usize::from(self.movie.metadata().width);
-        if self.block_mode {
-            width
-        } else {
-            width.div_ceil(2)
-        }
+        self.effective_size().0
     }
 
     pub fn set_options(&mut self, invert: bool, block_mode: bool) {
-        if self.invert == invert && self.block_mode == block_mode {
+        let next_style = if block_mode {
+            RenderStyle::HalfBlock
+        } else {
+            RenderStyle::Braille
+        };
+        if self.options.invert == invert && self.options.style == next_style {
             return;
         }
-        self.invert = invert;
-        self.block_mode = block_mode;
-        let height = usize::from(self.movie.metadata().height);
-        let rows = if block_mode {
-            height.div_ceil(2)
+        self.options.invert = invert;
+        self.options.style = next_style;
+        self.scratch.clear_history();
+    }
+
+    pub fn set_invert(&mut self, invert: bool) {
+        if self.options.invert == invert {
+            return;
+        }
+        self.options.invert = invert;
+        self.scratch.clear_history();
+    }
+
+    pub fn set_block_mode(&mut self, block_mode: bool) {
+        let next_style = if block_mode {
+            RenderStyle::HalfBlock
         } else {
-            height.div_ceil(4)
+            RenderStyle::Braille
         };
-        self.prev_rows = vec![String::new(); rows];
+        if self.options.style == next_style {
+            return;
+        }
+        self.options.style = next_style;
+        self.scratch.clear_history();
+    }
+
+    pub fn set_dither(&mut self, dither: bool) {
+        if self.options.dither == dither {
+            return;
+        }
+        self.options.dither = dither;
+        self.scratch.clear_history();
+    }
+
+    pub fn set_cell_aspect(&mut self, cell_aspect: f64) {
+        if !cell_aspect.is_finite() || cell_aspect <= 0.1 || cell_aspect >= 4.0 {
+            return;
+        }
+        if (self.options.cell_aspect - cell_aspect).abs() < f64::EPSILON {
+            return;
+        }
+        self.options.cell_aspect = cell_aspect;
+        self.scratch.clear_history();
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let next = Some((cols.max(1), rows.max(1)));
+        if self.custom_size == next {
+            return;
+        }
+        self.custom_size = next;
+        self.scratch.clear_history();
+    }
+
+    pub fn reset_size(&mut self) {
+        if self.custom_size.is_none() {
+            return;
+        }
+        self.custom_size = None;
+        self.scratch.clear_history();
+    }
+
+    pub fn invalidate(&mut self) {
+        self.scratch.clear_history();
     }
 
     pub fn render_diff(&mut self, frame_index: u32) -> Result<js_sys::Array, JsValue> {
-        let meta = self.movie.metadata();
-        let row_bytes = meta.row_bytes();
-        let width = usize::from(meta.width);
-        let height = usize::from(meta.height);
-        let bits = self
-            .movie
-            .frame(frame_index)
+        self.render_frame(frame_index)
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
 
-        let invert = self.invert;
-        let block_mode = self.block_mode;
         let diffs = js_sys::Array::new();
-
-        for (ry, prev) in self.prev_rows.iter_mut().enumerate() {
-            let line = if block_mode {
-                render_block_line(bits, row_bytes, width, height, ry, invert)
-            } else {
-                render_braille_line(bits, row_bytes, width, height, ry, invert)
-            };
-
-            if *prev != line {
-                *prev = line.clone();
-                let entry = js_sys::Array::new_with_length(2);
-                entry.set(0, JsValue::from(ry as u32));
-                entry.set(1, JsValue::from(line));
-                diffs.push(&entry);
-            }
+        for (ry, line) in self.scratch.changed_rows() {
+            let entry = js_sys::Array::new_with_length(2);
+            entry.set(0, JsValue::from(ry as u32));
+            entry.set(1, JsValue::from(line));
+            diffs.push(&entry);
         }
-
+        self.scratch.commit_lines();
         Ok(diffs)
     }
 }
@@ -178,23 +170,84 @@ impl BavPlayer {
 mod tests {
     use super::*;
 
+    fn make_player(width: u16, height: u16, frames: &[Vec<u8>]) -> BavPlayer {
+        let metadata = bav_format::Metadata {
+            width,
+            height,
+            fps: 12,
+            frame_count: frames.len() as u32,
+            keyframe_interval: 12,
+        };
+        let encoded = bav_format::encode(metadata, frames).unwrap();
+        BavPlayer::from_bytes(&encoded).unwrap()
+    }
+
+    fn render_diff_pairs(player: &mut BavPlayer, frame_index: u32) -> Vec<(usize, String)> {
+        player.render_frame(frame_index).unwrap();
+        let pairs = player
+            .scratch
+            .changed_rows()
+            .map(|(row, line)| (row, line.to_string()))
+            .collect();
+        player.scratch.commit_lines();
+        pairs
+    }
+
     #[test]
     fn braille_and_block_rendering_respect_invert() {
         // 4x4 frame: top 2 rows lit (0xf0), bottom 2 rows dark (0x00).
-        let bits = [0xf0u8, 0xf0, 0x00, 0x00];
-        let braille_normal = render_braille_line(&bits, 1, 4, 4, 0, false);
-        let braille_inverted = render_braille_line(&bits, 1, 4, 4, 0, true);
-        assert_eq!(braille_normal, "⠛⠛");
-        assert_eq!(braille_inverted, "⣤⣤");
+        let frame = vec![0xf0u8, 0xf0, 0x00, 0x00];
+        let mut player = make_player(4, 4, &[frame]);
 
-        let block_top = render_block_line(&bits, 1, 4, 4, 0, false);
-        let block_bot = render_block_line(&bits, 1, 4, 4, 1, false);
-        assert_eq!(block_top, "████");
-        assert_eq!(block_bot, "    ");
+        assert_eq!(player.text_cols(), 2);
+        assert_eq!(player.text_rows(), 1);
+        assert_eq!(render_diff_pairs(&mut player, 0), vec![(0, "⠛⠛".into())]);
+        // Identical frame yields an empty diff until invalidated or option changed.
+        assert!(render_diff_pairs(&mut player, 0).is_empty());
 
-        let block_top_inv = render_block_line(&bits, 1, 4, 4, 0, true);
-        let block_bot_inv = render_block_line(&bits, 1, 4, 4, 1, true);
-        assert_eq!(block_top_inv, "    ");
-        assert_eq!(block_bot_inv, "████");
+        player.set_options(true, false);
+        assert_eq!(render_diff_pairs(&mut player, 0), vec![(0, "⣤⣤".into())]);
+
+        player.set_options(false, true);
+        assert_eq!(player.text_cols(), 4);
+        assert_eq!(player.text_rows(), 2);
+        assert_eq!(
+            render_diff_pairs(&mut player, 0),
+            vec![(0, "████".into()), (1, "    ".into())]
+        );
+
+        player.set_options(true, true);
+        assert_eq!(
+            render_diff_pairs(&mut player, 0),
+            vec![(0, "    ".into()), (1, "████".into())]
+        );
+    }
+
+    #[test]
+    fn resize_and_dither_match_engine_renderer() {
+        let mut checker = vec![0u8; 2 * 16];
+        for y in 0..16 {
+            let byte = if y % 2 == 0 { 0b1010_1010 } else { 0b0101_0101 };
+            checker[y * 2] = byte;
+            checker[y * 2 + 1] = byte;
+        }
+        let mut player = make_player(16, 16, &[checker]);
+
+        player.resize(4, 2);
+        assert_eq!(player.text_cols(), 4);
+        assert_eq!(player.text_rows(), 2);
+
+        player.set_dither(true);
+        let diff = render_diff_pairs(&mut player, 0);
+        assert_eq!(diff.len(), 2);
+        assert_ne!(diff[0].1, "⠀⠀⠀⠀");
+        assert_ne!(diff[0].1, "⣿⣿⣿⣿");
+
+        player.invalidate();
+        assert_eq!(render_diff_pairs(&mut player, 0).len(), 2);
+
+        player.reset_size();
+        assert_eq!(player.text_cols(), 8);
+        assert_eq!(player.text_rows(), 4);
     }
 }

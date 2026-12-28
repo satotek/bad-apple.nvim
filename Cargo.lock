@@ -55,6 +55,7 @@ name = "bav-engine"
 version = "0.1.0"
 dependencies = [
  "bav-format",
+ "bav-render",
  "flate2",
  "rodio",
 ]
@@ -64,10 +65,15 @@ name = "bav-format"
 version = "0.1.0"
 
 [[package]]
+name = "bav-render"
+version = "0.1.0"
+
+[[package]]
 name = "bav-wasm"
 version = "0.1.0"
 dependencies = [
  "bav-format",
+ "bav-render",
  "js-sys",
  "wasm-bindgen",
 ]

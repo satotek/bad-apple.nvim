@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 bav-format = { path = "../bav-format" }
+bav-render = { path = "../bav-render" }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 
