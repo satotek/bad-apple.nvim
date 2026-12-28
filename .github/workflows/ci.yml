@@ -37,6 +37,9 @@ jobs:
           neovim: true
           version: stable
 
+      - name: Run external transport test (no engine required)
+        run: nvim --headless -u NONE -l tests/external.lua
+
       - name: Generate synthetic test movie (.bav.gz) and run Neovim integration test
         run: |
           python3 - <<'PY' | ./target/debug/bav-encode --raw-gray 16 12 12 /tmp/test.bav.gz
