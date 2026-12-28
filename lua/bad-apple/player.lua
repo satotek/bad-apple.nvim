@@ -1,12 +1,5 @@
 local Player = {}
 Player.__index = Player
-local paths = require("bad-apple.paths")
-
-local MESSAGE_FRAME_PATCH = 1
-local MESSAGE_METADATA = 2
-local MESSAGE_ENDED = 3
-local PROTOCOL_VERSION = 2
-local MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 
 local WINDOW_OPTIONS = {
   "wrap",
@@ -51,16 +44,6 @@ local HELP_LINES = {
   "  ?          Toggle this help window",
   "  q          Quit player",
 }
-
-local function read_u16(bytes, offset)
-  local a, b = bytes:byte(offset, offset + 1)
-  return a + b * 0x100
-end
-
-local function read_u32(bytes, offset)
-  local a, b, c, d = bytes:byte(offset, offset + 3)
-  return a + b * 0x100 + c * 0x10000 + d * 0x1000000
-end
 
 local function format_time(seconds)
   local clamped = math.max(0, math.floor(seconds))
@@ -123,10 +106,12 @@ local function compute_float_config(float_options)
   }
 end
 
-function Player.new(options, on_stop)
+function Player.new(options, on_stop, transport)
   return setmetatable({
     options = options,
     on_stop = on_stop,
+    transport = transport or require("bad-apple.engine"),
+    transport_handle = nil,
     buffer = nil,
     window = nil,
     help_buffer = nil,
@@ -136,14 +121,9 @@ function Player.new(options, on_stop)
     saved_window_options = nil,
     saved_guicursor = nil,
     augroup = nil,
-    process = nil,
-    stdin = nil,
-    stdout = nil,
-    stderr = nil,
-    bytes = "",
     paused = false,
     ended = false,
-    muted = false,
+    muted = options.muted == true,
     style = resolve_style(options.style),
     theme_index = resolve_theme_index(options.theme),
     inverted = resolve_invert(options.invert),
@@ -645,7 +625,6 @@ function Player:fail_protocol(reason)
     return
   end
   self.protocol_error = true
-  self.bytes = ""
   self.pending_rows = {}
   self.pending_total_rows = nil
   self.pending_frame_index = nil
@@ -660,215 +639,124 @@ function Player:fail_protocol(reason)
   end)
 end
 
-function Player:apply_message(payload)
-  if self.protocol_error then
-    return
-  end
-  if #payload < 1 then
-    self:fail_protocol("empty message payload")
-    return
-  end
-
-  local message_type = payload:byte(1)
-  if message_type == MESSAGE_METADATA then
-    if #payload < 11 then
-      self:fail_protocol("truncated metadata payload")
-      return
-    end
-    if #payload >= 13 then
-      local protocol_version = read_u16(payload, 12)
-      if protocol_version ~= PROTOCOL_VERSION then
-        self:fail_protocol(
-          string.format("expected protocol v%d, got v%d", PROTOCOL_VERSION, protocol_version)
-        )
-        return
-      end
-    end
-    self.metadata_received = true
-    self.fps = read_u16(payload, 2)
-    self.frame_count = read_u32(payload, 4)
+function Player:flush_or_schedule()
+  if self.transport and self.transport.sync_flush and not vim.in_fast_event() then
+    self:flush_frame()
+  else
     self:schedule_flush()
-    return
   end
-
-  if message_type == MESSAGE_ENDED then
-    self.ended = true
-    self.paused = true
-    self:schedule_flush()
-    return
-  end
-
-  if message_type ~= MESSAGE_FRAME_PATCH then
-    return
-  end
-
-  if not self.metadata_received then
-    self:fail_protocol("missing metadata header; outdated bav-engine binary")
-    return
-  end
-
-  if #payload < 9 then
-    self:fail_protocol("truncated frame patch header")
-    return
-  end
-
-  local frame_index = read_u32(payload, 2)
-  local total_rows = read_u16(payload, 6)
-  local row_count = read_u16(payload, 8)
-  local cursor = 10
-  local decoded_rows = {}
-
-  for _ = 1, row_count do
-    if cursor + 5 > #payload then
-      self:fail_protocol("truncated row entry header")
-      return
-    end
-    local row = read_u16(payload, cursor)
-    local length = read_u32(payload, cursor + 2)
-    cursor = cursor + 6
-    if cursor + length - 1 > #payload then
-      self:fail_protocol("truncated row entry payload")
-      return
-    end
-    local line = payload:sub(cursor, cursor + length - 1)
-    if line:find("[\r\n]") then
-      self:fail_protocol("row text contains unexpected newline")
-      return
-    end
-    decoded_rows[row] = line
-    cursor = cursor + length
-  end
-
-  if cursor ~= #payload + 1 then
-    self:fail_protocol("unexpected trailing bytes in frame patch")
-    return
-  end
-
-  -- Drop stale queued rows beyond the new height when shrinking the window.
-  if self.pending_total_rows and total_rows < self.pending_total_rows then
-    for row in pairs(self.pending_rows) do
-      if row >= total_rows then
-        self.pending_rows[row] = nil
-      end
-    end
-  end
-
-  self.pending_frame_index = frame_index
-  self.pending_total_rows = total_rows
-  for row, line in pairs(decoded_rows) do
-    self.pending_rows[row] = line
-  end
-
-  self:schedule_flush()
 end
 
-function Player:consume(data)
-  if self.protocol_error then
+function Player:apply_state(state)
+  if type(state) ~= "table" then
     return
   end
-  self.bytes = self.bytes .. data
-  while #self.bytes >= 4 do
-    local payload_size = read_u32(self.bytes, 1)
-    if payload_size > MAX_PAYLOAD_BYTES then
-      self:fail_protocol("frame payload exceeds maximum size")
-      return
-    end
-    if #self.bytes < payload_size + 4 then
-      return
-    end
-    local payload = self.bytes:sub(5, payload_size + 4)
-    self.bytes = self.bytes:sub(payload_size + 5)
-    self:apply_message(payload)
-    if self.protocol_error then
-      return
-    end
+  if type(state.paused) == "boolean" then
+    self.paused = state.paused
   end
+  if type(state.ended) == "boolean" then
+    self.ended = state.ended
+  end
+  if type(state.muted) == "boolean" then
+    self.muted = state.muted
+  end
+  if type(state.inverted) == "boolean" then
+    self.inverted = state.inverted
+  end
+  if type(state.dithered) == "boolean" then
+    self.dithered = state.dithered
+  end
+  if type(state.looping) == "boolean" then
+    self.looping = state.looping
+  end
+  if type(state.style) == "string" then
+    self.style = resolve_style(state.style)
+  end
+  if tonumber(state.speed) then
+    self.speed = clamp(tonumber(state.speed), 0.25, 4.0)
+  end
+  if tonumber(state.volume) then
+    self.volume = clamp(tonumber(state.volume), 0.0, 2.0)
+  end
+  self:flush_or_schedule()
 end
 
 function Player:start(source)
-  local engine = paths.resolve_engine(self.options.engine_path)
-  if not engine then
-    error("bav-engine was not found; run cargo build or configure engine_path")
-  end
-  local movie = paths.resolve_movie(source or self.options.movie_path)
-  if not movie then
-    error("movie.bav was not found; run :BadApple or configure movie_path")
-  end
-
   self:create_buffer()
   local columns, rows = self:viewport_dimensions()
   self.last_columns = columns
   self.last_rows = rows
-  local arguments = { movie, tostring(columns), tostring(rows) }
-  local audio = self.options.audio_path ~= false and paths.resolve_audio(self.options.audio_path) or nil
-  if audio then
-    arguments[#arguments + 1] = audio
-  end
-  self.stdout = vim.uv.new_pipe(false)
-  self.stderr = vim.uv.new_pipe(false)
-  self.stdin = vim.uv.new_pipe(false)
-  self.process = vim.uv.spawn(engine, {
-    args = arguments,
-    stdio = { self.stdin, self.stdout, self.stderr },
-  }, function(code)
-    vim.schedule(function()
-      if self.stopping then
+
+  local settings = {
+    muted = self.muted,
+    style = self.style,
+    inverted = self.inverted,
+    dithered = self.dithered,
+    looping = self.looping,
+    close_on_end = self.close_on_end,
+    speed = self.speed,
+    volume = self.volume,
+    cell_aspect = self.options.cell_aspect,
+  }
+  local callbacks = {
+    on_metadata = function(metadata)
+      if self.stopping or self.protocol_error then
         return
       end
-      if code ~= 0 then
-        vim.notify("bad-apple.nvim: bav-engine exited with code " .. code, vim.log.levels.ERROR)
+      self.metadata_received = true
+      self.fps = metadata.fps
+      self.frame_count = metadata.frame_count
+      self:flush_or_schedule()
+    end,
+    on_patch = function(decoded_rows, total_rows, frame_index)
+      if self.stopping or self.protocol_error then
+        return
       end
+      -- Drop stale queued rows beyond the new height when shrinking the window.
+      if self.pending_total_rows and total_rows < self.pending_total_rows then
+        for row in pairs(self.pending_rows) do
+          if row >= total_rows then
+            self.pending_rows[row] = nil
+          end
+        end
+      end
+      self.pending_frame_index = frame_index
+      self.pending_total_rows = total_rows
+      for row, line in pairs(decoded_rows) do
+        self.pending_rows[row] = line
+      end
+      self:flush_or_schedule()
+    end,
+    on_ended = function()
+      if self.stopping or self.protocol_error then
+        return
+      end
+      self.ended = true
+      self.paused = true
+      self:flush_or_schedule()
+    end,
+    on_state = function(state)
+      if self.stopping or self.protocol_error then
+        return
+      end
+      self:apply_state(state)
+    end,
+    on_error = function(reason)
+      self:fail_protocol(reason)
+    end,
+    on_exit = function()
       self:stop(true)
-    end)
-  end)
-  if not self.process then
-    self.stdin:close()
-    self.stdout:close()
-    self.stderr:close()
-    error("failed to start bav-engine")
+    end,
+  }
+  local ok, handle = pcall(self.transport.start, source, self.options, settings, {
+    cols = columns,
+    rows = rows,
+  }, callbacks)
+  if not ok then
+    self:stop()
+    error(handle, 0)
   end
-
-  if self.style ~= "braille" then
-    self:send("style " .. self.style)
-  end
-  if self.inverted then
-    self:send("invert 1")
-  end
-  if self.dithered then
-    self:send("dither 1")
-  end
-  if self.looping then
-    self:send("loop 1")
-  end
-  if not self.close_on_end then
-    self:send("end_pause 1")
-  end
-  if math.abs(self.speed - 1.0) > 0.001 then
-    self:send(string.format("speed %.4f", self.speed))
-  end
-  if math.abs(self.volume - 1.0) > 0.001 then
-    self:send(string.format("volume %.4f", self.volume))
-  end
-  if self.options.cell_aspect and self.options.cell_aspect ~= 0.5 then
-    self:send(string.format("aspect %.4f", self.options.cell_aspect))
-  end
-
-  self.stdout:read_start(function(error_message, data)
-    if error_message then
-      vim.schedule(function()
-        vim.notify("bad-apple.nvim: " .. error_message, vim.log.levels.ERROR)
-      end)
-    elseif data then
-      self:consume(data)
-    end
-  end)
-  self.stderr:read_start(function(_, data)
-    if data and data ~= "" then
-      vim.schedule(function()
-        vim.notify("bad-apple.nvim: " .. vim.trim(data), vim.log.levels.ERROR)
-      end)
-    end
-  end)
+  self.transport_handle = handle
 end
 
 function Player:toggle_mute()
@@ -978,9 +866,8 @@ function Player:seek_ratio(ratio)
 end
 
 function Player:send(command)
-  if self.stdin and not self.stdin:is_closing() then
-    self.stdin:write(command .. "\n")
-    return true
+  if self.transport_handle then
+    return self.transport_handle.send(command)
   end
   return false
 end
@@ -1013,21 +900,10 @@ function Player:stop(close_buffer)
   self:close_help()
   self:restore_cursor()
 
-  for _, pipe in ipairs({ self.stdin, self.stdout, self.stderr }) do
-    if pipe and not pipe:is_closing() then
-      pipe:read_stop()
-      pipe:close()
-    end
+  if self.transport_handle then
+    self.transport_handle.stop()
+    self.transport_handle = nil
   end
-  self.stdout = nil
-  self.stderr = nil
-  self.stdin = nil
-
-  if self.process and not self.process:is_closing() then
-    self.process:kill("sigterm")
-    self.process:close()
-  end
-  self.process = nil
 
   if self.augroup then
     pcall(vim.api.nvim_del_augroup_by_id, self.augroup)
